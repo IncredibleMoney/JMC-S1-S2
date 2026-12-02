@@ -17,26 +17,22 @@ Misc functions.
 Mostly copy-paste from torchvision references or other public repos like DETR:
 https://github.com/facebookresearch/detr/blob/master/util/misc.py
 """
-import os
-import sys
-import time
-import math
-import random
 import datetime
+import logging
+import math
+import os
+import random
 import subprocess
-from collections import defaultdict, deque
+import sys
+from typing import Dict, Optional, OrderedDict, Union
 
-import PIL
+import matplotlib.pyplot as plt
 import numpy as np
 import torch
-from torch import nn
 import torch.distributed as dist
-from PIL import ImageFilter, ImageOps
-from typing import Dict, Optional, OrderedDict, Tuple, Union
-import torch.nn.functional as F
-import argparse
-import logging
-import datetime
+from torch import nn
+
+
 def setup_logging(output_dir: str, is_main: bool):
     logger = logging.getLogger()
     logger.setLevel(logging.INFO)
@@ -68,60 +64,6 @@ def get_current_time(exact=False) -> str:
 
 
 
-
-
-@torch.jit.script
-def resize_pos_embed(
-    pos_embed: torch.Tensor,
-    src_shape: Tuple[int, int],  # 保持输入为Tuple[int]
-    dst_shape: Tuple[int, int],
-    mode: str = 'bicubic',
-    num_extra_tokens: int = 1
-) -> torch.Tensor:
-    # 将Python元组转换为张量进行比较
-    src_tensor = torch.tensor(src_shape, dtype=torch.int64, device=pos_embed.device)
-    dst_tensor = torch.tensor(dst_shape, dtype=torch.int64, device=pos_embed.device)
-    
-    # 张量化的形状比较
-    shape_equal = torch.all(torch.eq(src_tensor, dst_tensor))
-    
-    # 兼容TorchScript的条件判断
-    if bool(shape_equal.item()):  # 转换为Python布尔值
-        return pos_embed
-
-    # 维度验证（保持原有逻辑）
-    torch._assert(pos_embed.ndim == 3, "shape of pos_embed must be [1, L, C]")
-    
-    # 张量化的长度验证
-    _, L, C = pos_embed.shape
-    src_h, src_w = src_shape
-    expected_length = src_h * src_w + num_extra_tokens
-    
-    # 使用Tensor-based断言
-    torch._assert(
-        torch.eq(torch.tensor(L), torch.tensor(expected_length)),
-        f"Length mismatch: pos_embed length {L}, expected {expected_length}"
-    )
-
-    # 后续处理保持不变
-    extra_tokens = pos_embed[:, :num_extra_tokens]
-    src_weight = pos_embed[:, num_extra_tokens:]
-    src_weight = src_weight.reshape(1, src_h, src_w, C).permute(0, 3, 1, 2)
-
-    # 插值操作（保持float32转换）
-    dst_weight = F.interpolate(
-        src_weight.float(),
-        size=tuple(dst_shape),  # 显式转换为tuple
-        mode=mode,
-        align_corners=False
-    )
-    
-    # 结果处理
-    dst_weight = torch.flatten(dst_weight, 2).transpose(1, 2)
-    return torch.cat((extra_tokens, dst_weight.to(src_weight.dtype)), dim=1)
-
-
-import logging
 
 
 def _load_checkpoint(path):
@@ -197,14 +139,6 @@ def clip_gradients(model, clip):
     return norms
 
 
-def cancel_gradients_last_layer(epoch, model, freeze_last_layer):
-    if epoch >= freeze_last_layer:
-        return
-    for n, p in model.named_parameters():
-        if "last_layer" in n:
-            p.grad = None
-
-
 def restart_from_checkpoint(ckp_path, run_variables=None, **kwargs):
     """
     Re-start from checkpoint
@@ -257,207 +191,6 @@ def cosine_scheduler(base_value, final_value, epochs, niter_per_ep,
     return schedule
 
 
-def bool_flag(s):
-    """
-    Parse boolean arguments from the command line.
-    """
-    FALSY_STRINGS = {"off", "false", "0"}
-    TRUTHY_STRINGS = {"on", "true", "1"}
-    if s.lower() in FALSY_STRINGS:
-        return False
-    elif s.lower() in TRUTHY_STRINGS:
-        return True
-    else:
-        raise argparse.ArgumentTypeError("invalid value for a boolean flag")
-
-
-def fix_random_seeds(seed=31):
-    """
-    Fix random seeds.
-    """
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
-    np.random.seed(seed)
-
-
-class SmoothedValue(object):
-    """Track a series of values and provide access to smoothed values over a
-    window or the global series average.
-    """
-
-    def __init__(self, window_size=20, fmt=None):
-        if fmt is None:
-            fmt = "{median:.6f} ({global_avg:.6f})"
-        self.deque = deque(maxlen=window_size)
-        self.total = 0.0
-        self.count = 0
-        self.fmt = fmt
-
-    def update(self, value, n=1):
-        self.deque.append(value)
-        self.count += n
-        self.total += value * n
-
-    def synchronize_between_processes(self):
-        """
-        Warning: does not synchronize the deque!
-        """
-        if not is_dist_avail_and_initialized():
-            return
-        t = torch.tensor([self.count, self.total], dtype=torch.float64, device='cuda')
-        dist.barrier()
-        dist.all_reduce(t)
-        t = t.tolist()
-        self.count = int(t[0])
-        self.total = t[1]
-
-    @property
-    def median(self):
-        d = torch.tensor(list(self.deque))
-        return d.median().item()
-
-    @property
-    def avg(self):
-        d = torch.tensor(list(self.deque), dtype=torch.float32)
-        return d.mean().item()
-
-    @property
-    def global_avg(self):
-        return self.total / self.count
-
-    @property
-    def max(self):
-        return max(self.deque)
-
-    @property
-    def value(self):
-        return self.deque[-1]
-
-    def __str__(self):
-        return self.fmt.format(
-            median=self.median,
-            avg=self.avg,
-            global_avg=self.global_avg,
-            max=self.max,
-            value=self.value)
-
-
-def reduce_dict(input_dict, average=True):
-    """
-    Args:
-        input_dict (dict): all the values will be reduced
-        average (bool): whether to do average or sum
-    Reduce the values in the dictionary from all processes so that all processes
-    have the averaged results. Returns a dict with the same fields as
-    input_dict, after reduction.
-    """
-    world_size = get_world_size()
-    if world_size < 2:
-        return input_dict
-    with torch.no_grad():
-        names = []
-        values = []
-        # sort the keys so that they are consistent across processes
-        for k in sorted(input_dict.keys()):
-            names.append(k)
-            values.append(input_dict[k])
-        values = torch.stack(values, dim=0)
-        dist.all_reduce(values)
-        if average:
-            values /= world_size
-        reduced_dict = {k: v for k, v in zip(names, values)}
-    return reduced_dict
-
-
-class MetricLogger(object):
-    def __init__(self, delimiter="\t"):
-        self.meters = defaultdict(SmoothedValue)
-        self.delimiter = delimiter
-
-    def update(self, **kwargs):
-        for k, v in kwargs.items():
-            if isinstance(v, torch.Tensor):
-                v = v.item()
-            assert isinstance(v, (float, int))
-            self.meters[k].update(v)
-
-    def __getattr__(self, attr):
-        if attr in self.meters:
-            return self.meters[attr]
-        if attr in self.__dict__:
-            return self.__dict__[attr]
-        raise AttributeError("'{}' object has no attribute '{}'".format(
-            type(self).__name__, attr))
-
-    def __str__(self):
-        loss_str = []
-        for name, meter in self.meters.items():
-            loss_str.append(
-                "{}: {}".format(name, str(meter))
-            )
-        return self.delimiter.join(loss_str)
-
-    def synchronize_between_processes(self):
-        for meter in self.meters.values():
-            meter.synchronize_between_processes()
-
-    def add_meter(self, name, meter):
-        self.meters[name] = meter
-
-    def log_every(self, iterable, print_freq, header=None):
-        i = 0
-        if not header:
-            header = ''
-        start_time = time.time()
-        end = time.time()
-        iter_time = SmoothedValue(fmt='{avg:.6f}')
-        data_time = SmoothedValue(fmt='{avg:.6f}')
-        space_fmt = ':' + str(len(str(len(iterable)))) + 'd'
-        if torch.cuda.is_available():
-            log_msg = self.delimiter.join([
-                header,
-                '[{0' + space_fmt + '}/{1}]',
-                'eta: {eta}',
-                '{meters}',
-                'time: {time}',
-                'data: {data}',
-                'max mem: {memory:.0f}'
-            ])
-        else:
-            log_msg = self.delimiter.join([
-                header,
-                '[{0' + space_fmt + '}/{1}]',
-                'eta: {eta}',
-                '{meters}',
-                'time: {time}',
-                'data: {data}'
-            ])
-        MB = 1024.0 * 1024.0
-        for obj in iterable:
-            data_time.update(time.time() - end)
-            yield obj
-            iter_time.update(time.time() - end)
-            if i % print_freq == 0 or i == len(iterable) - 1:
-                eta_seconds = iter_time.global_avg * (len(iterable) - i)
-                eta_string = str(datetime.timedelta(seconds=int(eta_seconds)))
-                if torch.cuda.is_available():
-                    print(log_msg.format(
-                        i, len(iterable), eta=eta_string,
-                        meters=str(self),
-                        time=str(iter_time), data=str(data_time),
-                        memory=torch.cuda.max_memory_allocated() / MB))
-                else:
-                    print(log_msg.format(
-                        i, len(iterable), eta=eta_string,
-                        meters=str(self),
-                        time=str(iter_time), data=str(data_time)))
-            i += 1
-            end = time.time()
-        total_time = time.time() - start_time
-        total_time_str = str(datetime.timedelta(seconds=int(total_time)))
-        print('{} Total time: {} ({:.6f} s / it)'.format(
-            header, total_time_str, total_time / len(iterable)))
-
 def get_sha():
     # 获取当前脚本所在目录的路径
     cwd = os.path.dirname(os.path.abspath(__file__))
@@ -497,94 +230,6 @@ def get_sha():
     # 返回最终的 Git 信息
     return message
 
-
-def is_dist_avail_and_initialized():
-    if not dist.is_available():
-        return False
-    if not dist.is_initialized():
-        return False
-    return True
-
-
-def get_world_size():
-    if not is_dist_avail_and_initialized():
-        return 1
-    return dist.get_world_size()
-
-
-def get_rank():
-    if not is_dist_avail_and_initialized():
-        return 0
-    return dist.get_rank()
-
-
-def is_main_process():
-    return get_rank() == 0
-
-
-def save_on_master(*args, **kwargs):
-    if is_main_process():
-        torch.save(*args, **kwargs)
-
-
-def setup_for_distributed(is_master):
-    """
-    This function disables printing when not in master process
-    """
-    import builtins as __builtin__
-    builtin_print = __builtin__.print
-
-    def print(*args, **kwargs):
-        force = kwargs.pop('force', False)
-        if is_master or force:
-            builtin_print(*args, **kwargs)
-
-    __builtin__.print = print
-
-
-def init_distributed_mode(args):
-    # launched with torch.distributed.launch
-    if 'RANK' in os.environ and 'WORLD_SIZE' in os.environ:
-        args.rank = int(os.environ["RANK"])
-        args.world_size = int(os.environ['WORLD_SIZE'])
-        args.gpu = int(os.environ['LOCAL_RANK'])
-    # launched with submitit on a slurm cluster
-    elif 'SLURM_PROCID' in os.environ:
-        args.rank = int(os.environ['SLURM_PROCID'])
-        args.gpu = args.rank % torch.cuda.device_count()
-    # launched naively with `python main_dino.py`
-    # we manually add MASTER_ADDR and MASTER_PORT to env variables
-    elif torch.cuda.is_available():
-        print('Will run the code on one GPU.')
-        args.rank, args.gpu, args.world_size = 0, 0, 1
-        os.environ['MASTER_ADDR'] = '127.0.0.1'
-        os.environ['MASTER_PORT'] = '29500'
-    else:
-        print('Does not support training without GPU.')
-        sys.exit(1)
-
-    dist.init_process_group(
-        backend="nccl",
-        init_method=args.dist_url,
-        world_size=args.world_size,
-        rank=args.rank,
-    )
-
-    torch.cuda.set_device(args.gpu)
-    print('| distributed init (rank {}): {}'.format(
-        args.rank, args.dist_url), flush=True)
-    dist.barrier()
-    setup_for_distributed(args.rank == 0)
-
-
-# def accuracy(output, target, topk=(1,)):
-#     """Computes the accuracy over the k top predictions for the specified values of k"""
-#     maxk = max(topk)
-#     batch_size = target.size(0)
-    # _, pred = output.topk(maxk, 1, True, True)
-    # pred = pred.t()
-    # correct = pred.eq(target.reshape(1, -1).expand_as(pred))
-    # return tuple([correct[:k].reshape(-1).float().sum(0) * 100. / batch_size for k in topk])
 
 def multi_class_accuracy(output, target, threshold=0.5):
     """
@@ -1001,47 +646,6 @@ class LARS(torch.optim.Optimizer):
                 p.add_(mu, alpha=-g['lr'])
 
 
-class MultiCropWrapper(nn.Module):
-    """
-    Perform forward pass separately on each resolution input.
-    The inputs corresponding to a single resolution are clubbed and single
-    forward is run on the same resolution inputs. Hence we do several
-    forward passes = number of different resolutions used. We then
-    concatenate all the output features and run the head forward on these
-    concatenated features.
-    """
-    def __init__(self, backbone, head):
-        super(MultiCropWrapper, self).__init__()
-        # disable layers dedicated to ImageNet labels classification
-        backbone.fc, backbone.head = nn.Identity(), nn.Identity()
-        self.backbone = backbone
-        self.head = head
-
-    def forward(self, x):
-        # convert to list
-        if not isinstance(x, list):
-            x = [x]
-        idx_crops = torch.cumsum(torch.unique_consecutive(
-            torch.tensor([inp.shape[-1] for inp in x]),
-            return_counts=True,
-        )[1], 0)
-        start_idx, output = 0, torch.empty(0).to(x[0].device)
-        print('idx_crops:', idx_crops)
-        for end_idx in idx_crops:
-            _out = self.backbone(torch.cat(x[start_idx: end_idx]))
-            # The output is a tuple with XCiT model. See:
-            # https://github.com/facebookresearch/xcit/blob/master/xcit.py#L404-L405
-            if isinstance(_out, tuple):
-                _out = _out[0]
-            print(f"Backbone output shape: {_out.shape}")
-            # accumulate outputs
-            output = torch.cat((output, _out))
-            start_idx = end_idx
-        # Run the head forward on the concatenated features.
-        print(f"Concatenated backbone output shape: {output.shape}")
-        return self.head(output)
-
-
 def get_params_groups(model, param_name=None):
     regularized = []
     not_regularized = []
@@ -1066,60 +670,6 @@ def has_batchnorms(model):
         if isinstance(module, bn_types):
             return True
     return False
-
-
-class PCA():
-    """
-    Class to  compute and apply PCA.
-    """
-    def __init__(self, dim=256, whit=0.5):
-        self.dim = dim
-        self.whit = whit
-        self.mean = None
-
-    def train_pca(self, cov):
-        """
-        Takes a covariance matrix (np.ndarray) as input.
-        """
-        d, v = np.linalg.eigh(cov)
-        eps = d.max() * 1e-5
-        n_0 = (d < eps).sum()
-        if n_0 > 0:
-            d[d < eps] = eps
-
-        # total energy
-        totenergy = d.sum()
-
-        # sort eigenvectors with eigenvalues order
-        idx = np.argsort(d)[::-1][:self.dim]
-        d = d[idx]
-        v = v[:, idx]
-
-        print("keeping %.2f %% of the energy" % (d.sum() / totenergy * 100.0))
-
-        # for the whitening
-        d = np.diag(1. / d**self.whit)
-
-        # principal components
-        self.dvt = np.dot(d, v.T)
-
-    def apply(self, x):
-        # input is from numpy
-        if isinstance(x, np.ndarray):
-            if self.mean is not None:
-                x -= self.mean
-            return np.dot(self.dvt, x.T).T
-
-        # input is from torch and is on GPU
-        if x.is_cuda:
-            if self.mean is not None:
-                x -= torch.cuda.FloatTensor(self.mean)
-            return torch.mm(torch.cuda.FloatTensor(self.dvt), x.transpose(0, 1)).transpose(0, 1)
-
-        # input if from torch, on CPU
-        if self.mean is not None:
-            x -= torch.FloatTensor(self.mean)
-        return torch.mm(torch.FloatTensor(self.dvt), x.transpose(0, 1)).transpose(0, 1)
 
 
 def compute_ap(ranks, nres):
@@ -1229,26 +779,6 @@ def compute_map(ranks, gnd, kappas=[]):
     return map, aps, pr, prs
 
 
-def multi_scale(samples, model):
-    v = None
-    for s in [1, 1/2**(1/2), 1/2]:  # we use 3 different scales
-        if s == 1:
-            inp = samples.clone()
-        else:
-            inp = nn.functional.interpolate(samples, scale_factor=s, mode='bilinear', align_corners=False)
-        feats = model(inp).clone()
-        if v is None:
-            v = feats
-        else:
-            v += feats
-    v /= 3
-    v /= v.norm()
-    return v
-
-
-import numpy as np
-
-import torch
 
 # --------------------------------------------------------
 # 2D sine-cosine position embedding
@@ -1310,117 +840,6 @@ def get_1d_sincos_pos_embed_from_grid(embed_dim, pos):
     return emb
 
 
-# --------------------------------------------------------
-# Interpolate position embeddings for high-resolution
-# References:
-# DeiT: https://github.com/facebookresearch/deit
-# --------------------------------------------------------
-def interpolate_pos_embed(model, checkpoint_model):
-    if 'pos_embed' in checkpoint_model:
-        pos_embed_checkpoint = checkpoint_model['pos_embed']
-        embedding_size = pos_embed_checkpoint.shape[-1]
-        num_patches = model.patch_embed.num_patches
-        num_extra_tokens = model.pos_embed.shape[-2] - num_patches
-        # height (== width) for the checkpoint position embedding
-        orig_size = int((pos_embed_checkpoint.shape[-2] - num_extra_tokens) ** 0.5)
-        # height (== width) for the new position embedding
-        new_size = int(num_patches ** 0.5)
-        # class_token and dist_token are kept unchanged
-        if orig_size != new_size:
-            print("Position interpolate from %dx%d to %dx%d" % (orig_size, orig_size, new_size, new_size))
-            extra_tokens = pos_embed_checkpoint[:, :num_extra_tokens]
-            # only the position tokens are interpolated
-            pos_tokens = pos_embed_checkpoint[:, num_extra_tokens:]
-            pos_tokens = pos_tokens.reshape(-1, orig_size, orig_size, embedding_size).permute(0, 3, 1, 2)
-            pos_tokens = torch.nn.functional.interpolate(
-                pos_tokens, size=(new_size, new_size), mode='bicubic', align_corners=False)
-            pos_tokens = pos_tokens.permute(0, 2, 3, 1).flatten(1, 2)
-            new_pos_embed = torch.cat((extra_tokens, pos_tokens), dim=1)
-            checkpoint_model['pos_embed'] = new_pos_embed
-
-# return all the 
-def get_all_directories(path):
-    directories = []
-    for root, dirs, files in os.walk(path):
-        for dir_name in dirs:
-            dir_path = os.path.join(root, dir_name)
-            directories.append(dir_path)
-    return directories
-
-from PIL import Image
-import matplotlib.pyplot as plt
-
-def save_img_from_tensor(tensor:torch.Tensor,save_path:str,index:int =-1,normalize:bool =True):
-    """
-    Save a tensor as an image file.
-    Args:
-        tensor (torch.Tensor): The input tensor to be saved as an image. 
-                               It should have shape (C, H, W) and values in the range [0, 1].
-    """
-    #RGB
-    save_indices=[0,1,2]
-    # Ensure the tensor is on CPU and convert to numpy array
-    img_arrays = tensor.detach().cpu().numpy()
-    if len(img_arrays.shape) !=4:
-        img_arrays = np.expand_dims(img_arrays, axis=0)
-
-    batch_num = img_arrays.shape[0]
-    if index >= batch_num or index < 0:
-        i = random.randint(0, batch_num - 1)
-    else:
-        i = index
-    img_array = img_arrays[i]
-    # Transpose the array from (C, H, W) to (H, W, C)
-    img_array = np.transpose(img_array, (1, 2, 0))
-    # denormalize if needed
-    #(0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
-    #S1 mean: [0.5314725213629343, 0.42714193033666087]
-    # S1 std:  [0.17917465947554354, 0.15669566073242783]
-    # S2 mean: [0.11240702673562387, 0.11260086309849643, 0.12167008656928939]
-    # S2 std:  [0.11240702673562387, 0.11260086309849643, 0.12167008656928939]
-    if img_array.shape[2] == 2:
-        mean = np.array([0.5314725213629343, 0.42714193033666087])
-        std = np.array([0.17917465947554354, 0.15669566073242783])
-    elif img_array.shape[2] == 3:
-        mean = np.array([0.11240702673562387, 0.11260086309849643, 0.12167008656928939])
-        std = np.array([0.09272561522737964, 0.07127158034556433, 0.07115266533745078])
-    if normalize:
-        img_array = (img_array * std) + mean
-    img_array = np.clip(img_array, 0, 1)
-    if img_array.shape[2] == 2:
-        vv = img_array[...,0]
-        vh = img_array[...,1]
-        plt.subplot(1,2,1)
-        plt.imshow(vv,cmap='gray')
-        plt.title('VV')
-        plt.subplot(1,2,2)
-        plt.imshow(vh,cmap='gray')
-        plt.title('VH')
-        save_name = os.path.basename(save_path).split('.')[0]
-        _save_path = os.path.dirname(save_path) + f'/{save_name}_batch{i}_vv_vh.png'
-        plt.savefig(_save_path)
-        return
-
-        
-    # Scale the pixel values to [0, 255] and convert to uint8
-    img_array = (img_array * 255).astype(np.uint8)
-    
-    # Create a PIL Image from the numpy array
-    img_array = img_array.squeeze()[:,:,save_indices]  # Remove single-dimensional entries
-    img_array = rescale(img_array)*255
-    img_array = img_array.astype(np.uint8)
-    img = Image.fromarray(img_array)
-    
-    # Generate a unique filename using timestamp
-    save_name = os.path.basename(save_path).split('.')[0]
-    _save_path = os.path.dirname(save_path) + f'/{save_name}_batch{i}_rgb.png'
-       
-        
-    # Save the image
-    img.save(_save_path)
-    print(f"Image saved to {_save_path}")
-       
-
 def rescale(img, oldMin=None, oldMax=None):
                  
     if oldMin is None:
@@ -1431,59 +850,6 @@ def rescale(img, oldMin=None, oldMax=None):
     oldRange = oldMax - oldMin
     img      = (img - oldMin) / oldRange
     return img
-def save_img_from_list(tesnor_list,save_path,batch_index,normalize=True):
-    rgb_mean = np.array([0.11240702673562387, 0.11260086309849643, 0.12167008656928939])
-    rgb_std = np.array([0.09272561522737964, 0.07127158034556433, 0.07115266533745078])
-    sar_mean = np.array([0.5314725213629343, 0.42714193033666087])
-    sar_std =   np.array([0.17917465947554354, 0.15669566073242783])
-    batch_num = tesnor_list[0].shape[0]
-    if batch_index >= batch_num or batch_index < 0:
-        i = random.randint(0, batch_num - 1)
-    else:
-        i = batch_index
-
-    np_imgs=[]
-    for t_img in tesnor_list:
-        img_arrays = t_img.detach().cpu().numpy()
-        if len(img_arrays.shape) !=4:
-            img_arrays = np.expand_dims(img_arrays, axis=0)
-        img_array = img_arrays[i]
-        # Transpose the array from (C, H, W) to (H, W, C)
-        img_array = np.transpose(img_array, (1, 2, 0))
-        if img_array.shape[2] == 2:
-            mean = sar_mean
-            std = sar_std
-        elif img_array.shape[2] == 3:
-            mean = rgb_mean
-            std = rgb_std
-        if normalize:
-            img_array = (img_array * std) + mean
-        img_array = np.clip(img_array, 0, 1)
-        np_imgs.append(img_array)
-    num_view=len(np_imgs)
-    i=0
-    plt.figure(figsize=(30,5))
-    for np_img in np_imgs:
-        if np_img.shape[2] ==2:
-            vv = np_img[...,0]
-            vh = np_img[...,1]
-            vv_vh = (vv + vh)/2.0
-            vis_sar = np.concatenate([vv[:, :, np.newaxis], vh[:, :, np.newaxis], vv_vh[:, :, np.newaxis]], axis=2)
-            plt.subplot(1,num_view,i+1)
-            plt.imshow(rescale(vis_sar))
-            plt.title('S1 SAR(VV+VH+VV_VH)')
-            i+=1
-        else:
-            plt.subplot(1,num_view,i+1)
-            i+=1
-            plt.imshow(rescale(np_img))
-            plt.title('S2 RGB')
-
-    save_name = os.path.basename(save_path).split('.')[0]
-    _save_path = os.path.dirname(save_path) + f'/{save_name}_batch{i}.png'
-    plt.savefig(_save_path)
-
-
 def save_img_from_list2(opts,sars,preds_list,save_path,batch_index,normalize=True):
     rgb_mean = np.array([0.11240702673562387, 0.11260086309849643, 0.12167008656928939])
     rgb_std = np.array([0.09272561522737964, 0.07127158034556433, 0.07115266533745078])

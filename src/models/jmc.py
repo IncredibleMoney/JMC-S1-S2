@@ -10,12 +10,11 @@
 # --------------------------------------------------------
 # Modified by Qian Chen
 # --------------------------------------------------------
-# 结合mae和dino的单模态自监督学习框架
+# 双模态像素重建与 DINO 自蒸馏
 
 # modality_num=2, 支持光学影像和SAR影像的联合训练
 # learnable_modality_embeding
 # reconstruction decoder mlp predector
-# decoder加入xattn
 from functools import partial
 
 import torch
@@ -23,70 +22,12 @@ import torch.nn as nn
 
 from .vision_transformer import PatchEmbed, Block,Mlp
 import numpy as np
-from rscrom.utils import get_2d_sincos_pos_embed_tensor
+from jmc.utils import get_2d_sincos_pos_embed_tensor
 import torch.distributed as dist
 import torch.nn.functional as F
 from .mae import MaskedAutoencoderViT
 from .vision_transformer import DINOHead
-from rscrom.utils import trunc_normal_
-import random
-# 跨模态注意力模块
-class MLP(nn.Module):
-    def __init__(self, dim, mlp_ratio=4.0, drop=0.0):
-        super().__init__()
-        hidden = int(dim * mlp_ratio)
-        self.fc1 = nn.Linear(dim, hidden)
-        self.fc2 = nn.Linear(hidden, dim)
-        self.drop = nn.Dropout(drop)
-
-    def forward(self, x):
-        x = self.fc1(x)
-        x = F.gelu(x)
-        x = self.drop(x)
-        x = self.fc2(x)
-        x = self.drop(x)
-        return x
-
-class CrossAttnBlock(nn.Module):
-    """
-    更新一侧 token：  out = x + CrossAttn(LN(x), LN(kv))  ;  out = out + MLP(LN(out))
-    """
-    def __init__(self, dim, num_heads, attn_drop=0.0, proj_drop=0.0, mlp_ratio=4.0):
-        super().__init__()
-        self.ln_q = nn.LayerNorm(dim)
-        self.ln_kv = nn.LayerNorm(dim)
-        self.attn = nn.MultiheadAttention(dim, num_heads, dropout=attn_drop, batch_first=True)
-        self.proj_drop = nn.Dropout(proj_drop)
-
-        self.ln_mlp = nn.LayerNorm(dim)
-        self.mlp = MLP(dim, mlp_ratio=mlp_ratio, drop=proj_drop)
-
-        # 可选：门控，防止噪声模态把对方带偏（训练更稳）
-        self.gate = nn.Parameter(torch.tensor(1.0))
-
-    def forward(self, x_q, x_kv, attn_mask=None, key_padding_mask=None):
-        q = self.ln_q(x_q)
-        kv = self.ln_kv(x_kv)
-        # cross-attention: Q来自x_q, K/V来自x_kv
-        attn_out, _ = self.attn(q, kv, kv, attn_mask=attn_mask, key_padding_mask=key_padding_mask, need_weights=False)
-        x = x_q + self.proj_drop(self.gate * attn_out)
-        x = x + self.mlp(self.ln_mlp(x))
-        return x
-
-class XAttention(nn.Module):
-    """
-    双向更新：S1<-S2 和 S2<-S1
-    """
-    def __init__(self, dim, num_heads, **kwargs):
-        super().__init__()
-        self.xattn1 = CrossAttnBlock(dim, num_heads, **kwargs)
-        self.xattn2 = CrossAttnBlock(dim, num_heads, **kwargs)
-
-    def forward(self, query1, query2,context):
-        x1 = self.xattn1(query1, context)
-        x2 = self.xattn2(query2, context)
-        return x1,x2
-
+from jmc.utils import trunc_normal_
 
 
 class HRConvTokenizer(nn.Module):
@@ -123,7 +64,7 @@ class JMC(nn.Module):
                  decoder_embed_dim=512, decoder_depth=8, decoder_num_heads=16, modality_num=2,
                  mlp_ratio=4., qkv_bias=False, qk_scale=None, drop_rate=0., attn_drop_rate=0.,
                  drop_path_rate=0., norm_layer=nn.LayerNorm, norm_pix_loss=False,
-                 use_hr_branch=False, hr_in_chans=3, **kwargs):
+                 use_hr_branch=False, hr_in_chans=3, tokenizer_layernorm=True, **kwargs):
         super().__init__()
 
         # --------------------------------------------------------------------------
@@ -136,6 +77,7 @@ class JMC(nn.Module):
         self.embed_dim = embed_dim
         self.in_chans = in_chans
         self.use_hr_branch = use_hr_branch
+        self.tokenizer_layernorm = tokenizer_layernorm
         self.num_patches = (img_size // patch_size) * (img_size // patch_size)
         self.tokenizers = nn.ModuleList([self._create_tokenizer(img_size, patch_size, in_chans[i], embed_dim)   for i in range(modality_num)])
 
@@ -232,14 +174,11 @@ class JMC(nn.Module):
     def _create_tokenizer(self,img_size, patch_size, in_chans, embed_dim):
         patch_embed = PatchEmbed(img_size, patch_size, in_chans, embed_dim)
         proj = nn.Linear(embed_dim, embed_dim)
-        layer_norm = nn.LayerNorm(embed_dim)
+        layer_norm = nn.LayerNorm(embed_dim) if self.tokenizer_layernorm else nn.Identity()
         tokenizer = nn.Sequential(patch_embed, proj, layer_norm)
         return tokenizer
     
 
-    def _create_gf_tokenizer(self, img_size, patch_size, in_chans, embed_dim):
-        pass
-    
     def patchify(self, imgs):
         """
         imgs: (N, C, H, W)
@@ -269,39 +208,11 @@ class JMC(nn.Module):
         imgs = x.reshape(shape=(x.shape[0], c, h * p, h * p))
         return imgs
 
-    def random_masking(self, x, mask_ratio):
-        """
-        Perform per-sample random masking by per-sample shuffling.
-        Per-sample shuffling is done by argsort random noise.
-        x: [N, L, D], sequence
-        """
-        N, L, D = x.shape  # batch, length, dim
-        len_keep = int(L * (1 - mask_ratio))
-
-        noise = torch.rand(N, L, device=x.device)  # noise in [0, 1]
-
-        # sort noise for each sample
-        ids_shuffle = torch.argsort(noise, dim=1)  # ascend: small is keep, large is remove
-        ids_restore = torch.argsort(ids_shuffle, dim=1)
-
-        # keep the first subset
-        ids_keep = ids_shuffle[:, :len_keep]
-        x_masked = torch.gather(x, dim=1, index=ids_keep.unsqueeze(-1).repeat(1, 1, D))
-
-        # generate the binary mask: 0 is keep, 1 is remove
-        mask = torch.ones([N, L], device=x.device)
-        mask[:, :len_keep] = 0
-        # unshuffle to get the binary mask
-        mask = torch.gather(mask, dim=1, index=ids_restore)
-
-        return x_masked, mask, ids_restore
-
     def random_masking_mm(self,opt,sar, mask_ratio):
         x = opt
         total_mask_ratio = mask_ratio
         N, L, D = x.shape  # batch, length, dim
         len_keep = int(L * (1 - total_mask_ratio))
-        # opt_len_keep_ratio = random.uniform(0.5, 0.6)
         opt_len_keep_ratio = 0.5
         opt_len_keep = int(len_keep * opt_len_keep_ratio)
         sar_len_keep = len_keep - opt_len_keep
@@ -403,29 +314,6 @@ class JMC(nn.Module):
 
         return latents, opt_mask, sar_mask, hr_mask, ids_restore
 
-    def forward_student_encoder(self,img,mask_ratio): 
-        latents = []
-        # Patch embedding
-        img = self.tokenizers[0](img)
-        # self.pos_embed = self.pos_embed.to(img.device)
-        # Add positional embedding + resolution embedding
-        img = img + self.pos_embed[None, 1:, :] + self.modality_embeds[0]
-        # Masking: length -> length * mask_ratio
-        img, mask, ids_restore = self.random_masking(img, mask_ratio)
-        
-        # Add cls token
-        cls_token = self.global_cls_token + self.pos_embed[None, :1, :]
-        cls_tokens = cls_token.expand(img.shape[0], -1, -1)
-        img = torch.cat((cls_tokens, img), dim=1)
-
-        for blk in self.blocks:
-            img = blk(img)
-        img = self.norm(img)
-        latents.append(img)
-
-        # print(latents[0].shape)
-        return latents, mask, ids_restore
-
     def forward_student_encoder_mm(self,opt,sar,mask_ratio):
         
         latents = []
@@ -474,29 +362,6 @@ class JMC(nn.Module):
         # print('latents shapes:',opt_latent.shape,sar_latent.shape)
         return latents, opt_mask, sar_mask, ids_restore
 
-    def forward_teacher_encoder(self,img):
-        latents = []
-        # Patch embedding
-        img = self.tokenizers[0](img)
-       
-        # self.pos_embed = self.pos_embed.to(img.device)
-        # Add positional embedding + resolution embedding
-        img = img + self.pos_embed[None, 1:, :] + self.modality_embeds[0]
-       
-        # Add cls token
-        cls_token = self.global_cls_token + self.pos_embed[None, :1, :]
-        cls_tokens = cls_token.expand(img.shape[0], -1, -1)
-        img = torch.cat((cls_tokens, img), dim=1)
-
-        for blk in self.blocks:
-            img = blk(img)
-        
-        img = self.norm(img)
-       
-        latents.append(img)
-       
-        return latents
-    
     def forward_teacher_encoder_mm(self,opt=None,sar=None):
         if opt is None and sar is None:
             raise ValueError("At least one modality input is required.")
@@ -549,12 +414,6 @@ class JMC(nn.Module):
         x = self.norm(x)
         latents.append(x)
         return latents
-
-    def forward_single_modality_decoder(self, latent, ids_restore):
-        if isinstance(latent, list):
-            latent = latent[0]
-        decoder_output = self.opt_decoder(latent,ids_restore=ids_restore)
-        return decoder_output
 
     def forward_multi_modality_decoder(self, latents, ids_restore):
         decoder_outputs = []
@@ -653,16 +512,16 @@ class JMC(nn.Module):
         return (latent_cls, loss) if not return_output else (latent_cls, loss, recon_outputs)
     
  
-    def forward_teacher(self, opts, sars, hrs=None):
+    def forward_teacher(self, opts, sars, hrs=None, concat_modalities=False):
         opt_projected_cls = None
         sar_projected_cls = None
         hr_projected_cls = None
         if opts is not None:
-            opt_latents1 = self.forward_teacher_encoder_mm(opts[0], sar=None)
-            opt_latents2 = self.forward_teacher_encoder_mm(opts[1], sar=None)
+            opt_latents1 = self.forward_teacher_encoder_mm(opts[0], sar=sars[0] if concat_modalities else None)
+            opt_latents2 = self.forward_teacher_encoder_mm(opts[1], sar=sars[1] if concat_modalities else None)
             opt_cls_token = torch.cat((opt_latents1[0][:, 0, :], opt_latents2[0][:, 0, :]), dim=0)
             opt_projected_cls = self.projector(opt_cls_token)
-        if sars is not None:
+        if sars is not None and not concat_modalities:
             sar_latents1 = self.forward_teacher_encoder_mm(opt=None, sar=sars[0])
             sar_latents2 = self.forward_teacher_encoder_mm(opt=None, sar=sars[1])
             sar_cls_token = torch.cat((sar_latents1[0][:, 0, :], sar_latents2[0][:, 0, :]), dim=0)
@@ -722,12 +581,13 @@ class JMC(nn.Module):
 
     
     def forward(self, imgs1, imgs2=None, imgs2_t=None, imgs_hr=None,
-                mask_ratio=0.75, return_output=False, return_cls_token=False):
+                mask_ratio=0.75, return_output=False, return_cls_token=False,
+                concat_modalities=False):
         if self.mode == 'student':
             return self.forward_student(imgs1, imgs2, sars_target=imgs2_t, hrs=imgs_hr,
                                         mask_ratio=mask_ratio, return_output=return_output)
         elif self.mode == 'teacher':
-            return self.forward_teacher(imgs1, imgs2, hrs=imgs_hr)
+            return self.forward_teacher(imgs1, imgs2, hrs=imgs_hr, concat_modalities=concat_modalities)
         elif self.mode == 'finetune':
             return self.forward_finetune(imgs1, imgs2, return_cls_token=return_cls_token)
         else:
@@ -813,34 +673,6 @@ class ReconstructionDecoder(nn.Module):
         # 例如，打印移动信息
         return self
 
-class MultiModalityReconstructionDecoder(nn.Module):
-    def __init__(self, modality_num, embed_dim, decoder_embed_dim, decoder_depth, decoder_num_heads, patch_size,num_patches, in_chans, mlp_ratio=4., norm_layer=nn.LayerNorm):
-        super().__init__()
-        
-        
-        
-        self.decoders = nn.ModuleList()
-        for _ in range(modality_num):
-            decoder = ReconstructionDecoder(
-                embed_dim,
-                decoder_embed_dim,
-                decoder_depth,
-                decoder_num_heads,
-                patch_size,
-                num_patches,
-                in_chans,
-                mlp_ratio,
-                norm_layer
-            )
-            self.decoders.append(decoder)
-
-    def forward(self, latents, ids_restore):
-        outputs = []
-        for i, decoder in enumerate(self.decoders):
-            output = decoder(latents[i+1], ids_restore)
-            outputs.append(output)
-        return outputs
-
 class DINOLoss(nn.Module):
     def __init__(self, out_dim,  warmup_teacher_temp, teacher_temp,
                  warmup_teacher_temp_epochs, nepochs, student_temp=0.1,
@@ -868,13 +700,13 @@ class DINOLoss(nn.Module):
         # teacher centering and sharpening
         temp = self.teacher_temp_schedule[epoch]
         teacher_out = F.softmax((teacher_output - self.center) / temp, dim=-1)
-        teacher_out = teacher_out.detach().chunk(2, dim=0)
+        teacher_out = teacher_out.detach().split(student_out[0].shape[0], dim=0)
         
         total_loss = 0
         n_loss = 0
         for i,stu_out in enumerate(student_out):
             for j,tea_out in enumerate(teacher_out):
-                if i == j:
+                if i == j % len(student_out):
                     continue
                 loss = torch.sum(-tea_out * F.log_softmax(stu_out, dim=-1), dim=-1)
                 total_loss += loss.mean()

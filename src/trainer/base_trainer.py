@@ -19,8 +19,8 @@ if hasattr(torch.backends, "cudnn"):
 
 from abc import ABC, abstractmethod
 
-import rscrom.utils as utils
-from rscrom.utils import DistEnv
+import jmc.utils as utils
+from jmc.utils import DistEnv
 
 
 # -----------------------------
@@ -56,7 +56,7 @@ class TrainCfg:
     save_steps: int = -1
 
     # Data
-    data_dir: str = "data/SEN1-2"
+    data_dir: str = "data/SEN12MS"
     num_workers: int = 8
 
     # Misc/IO
@@ -247,8 +247,8 @@ class BaseTrainer(ABC):
                 model=self.env.unwrap_model(self.model),
                 optimizer=self.optimizer,
                 fp16_scaler=self.fp16_scaler,
-                teacher=self.teacher,
-                dino_loss=self.dino_loss,
+                teacher=getattr(self, "teacher", None),
+                dino_loss=getattr(self, "dino_loss", None),
             )
             if self.env.is_main_process:
                 logging.info(

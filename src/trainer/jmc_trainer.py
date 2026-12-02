@@ -5,14 +5,19 @@ import torch.nn as nn
 from dataclasses import dataclass
 from typing import Any, Dict, Tuple
 
-import rscrom.utils as utils
+import jmc.utils as utils
 from .base_trainer import BaseTrainer, TrainCfg as _BaseTrainCfg
-from rscrom.models.jmc import DINOLoss, jmc_vit_small, jmc_vit_base
-from rscrom.datasets.sen12_dataset import SEN12DatasetNN
+from jmc.models.jmc import DINOLoss, jmc_vit_small, jmc_vit_base
+from jmc.datasets.sen12_dataset import SEN12DatasetNN
+from jmc.datasets.sen12ms_dataset import SEN12MSDatasetNN
 
 
 @dataclass
 class TrainCfg(_BaseTrainCfg):
+    in_chans: int | list[int] | tuple[int, int] = (3, 2)
+    dataset: str = "sen12ms"
+    teacher_input: str = "rgb"
+    tokenizer_layernorm: bool = True
     # DINO loss
     dino_out_dim: int = 4096
     teacher_temp: float = 0.04
@@ -20,7 +25,7 @@ class TrainCfg(_BaseTrainCfg):
     warmup_teacher_temp_epochs: int = 0
     student_temp: float = 0.1
 
-    # RSCROM-specific overrides
+    # JMC-specific overrides
     batch_size_per_gpu: int = 256
     epochs: int = 100
     warmup_epochs: int = 20
@@ -32,10 +37,10 @@ class TrainCfg(_BaseTrainCfg):
     hr_in_chans: int = 3
     hr_dino_weight: float = 1.0
 
-    description: str = "RSCROM Trainer Config :\n"
+    description: str = "JMC Trainer Config :\n"
 
 
-class RSCROMTrainer(BaseTrainer):
+class JMCTrainer(BaseTrainer):
     """Student-Teacher + DINO + EMA 预训练 Trainer"""
 
     # ------------------------------------------------------------------
@@ -44,16 +49,16 @@ class RSCROMTrainer(BaseTrainer):
 
     def build_model(self) -> nn.Module:
         cfg = self.cfg
-        hr_kwargs = dict(use_hr_branch=cfg.use_hr_branch, hr_in_chans=cfg.hr_in_chans) \
-            if cfg.use_hr_branch else {}
+        model_kwargs = dict(use_hr_branch=cfg.use_hr_branch, hr_in_chans=cfg.hr_in_chans,
+                            tokenizer_layernorm=cfg.tokenizer_layernorm)
 
         if cfg.arch in ("jmc-small", "jmc_small"):
-            student = jmc_vit_small(mode='student', in_chans=[3, 1], norm_pix_loss=True, **hr_kwargs)
-            teacher = jmc_vit_small(mode='teacher', in_chans=[3, 1], **hr_kwargs)
+            student = jmc_vit_small(mode='student', in_chans=cfg.in_chans, norm_pix_loss=True, **model_kwargs)
+            teacher = jmc_vit_small(mode='teacher', in_chans=cfg.in_chans, **model_kwargs)
             logging.info("build jmc_vit_small model (use_hr_branch=%s)", cfg.use_hr_branch)
         elif cfg.arch in ("jmc-base", "jmc_base"):
-            student = jmc_vit_base(mode='student', in_chans=[3, 1], norm_pix_loss=True, **hr_kwargs)
-            teacher = jmc_vit_base(mode='teacher', in_chans=[3, 1], **hr_kwargs)
+            student = jmc_vit_base(mode='student', in_chans=cfg.in_chans, norm_pix_loss=True, **model_kwargs)
+            teacher = jmc_vit_base(mode='teacher', in_chans=cfg.in_chans, **model_kwargs)
             logging.info("build jmc_vit_base model (use_hr_branch=%s)", cfg.use_hr_branch)
         else:
             raise NotImplementedError(f"Architecture {cfg.arch} is not supported.")
@@ -67,7 +72,8 @@ class RSCROMTrainer(BaseTrainer):
     def build_dataloader(self):
         cfg = self.cfg
         env = self.env
-        dataset = SEN12DatasetNN(base_dir=cfg.data_dir, num_views=2)
+        dataset_cls = SEN12MSDatasetNN if cfg.dataset == "sen12ms" else SEN12DatasetNN
+        dataset = dataset_cls(base_dir=cfg.data_dir, num_views=2)
         train_loader, train_sampler = env.make_dataloader(
             dataset=dataset,
             batch_size=cfg.batch_size_per_gpu,
@@ -144,6 +150,7 @@ class RSCROMTrainer(BaseTrainer):
             out_dim=cfg.dino_out_dim,
             warmup_teacher_temp=cfg.warmup_teacher_temp,
             teacher_temp=cfg.teacher_temp,
+            student_temp=cfg.student_temp,
             warmup_teacher_temp_epochs=cfg.warmup_teacher_temp_epochs,
             nepochs=self.max_epochs,
         ).to(self.env.device)
@@ -163,9 +170,9 @@ class RSCROMTrainer(BaseTrainer):
         env = self.env
         if isinstance(batch, (list, tuple)):
             sars, opts, sars_target = batch[0], batch[1], batch[2]
-            hrs = batch[3] if len(batch) > 3 and cfg.use_hr_branch else None
+            hrs = batch[4] if len(batch) > 4 and cfg.use_hr_branch else None
         else:
-            raise RuntimeError("Unexpected batch format from SEN12DatasetNN")
+            raise RuntimeError("Unexpected SEN12MS or SEN1-2 batch format")
 
         opts = [im.to(device, non_blocking=True) for im in opts]
         sars = [im.to(device, non_blocking=True) for im in sars]
@@ -174,8 +181,13 @@ class RSCROMTrainer(BaseTrainer):
             hrs = [im.to(device, non_blocking=True) for im in hrs]
 
         with amp_ctx:
-            teacher_outputs = self.teacher(opts, None, imgs_hr=hrs)
-            opt_teacher_outputs = teacher_outputs['opt_latent_cls']
+            teacher_sars = None if cfg.teacher_input == "rgb" else sars
+            teacher_outputs = self.teacher(
+                opts, teacher_sars, imgs_hr=hrs, concat_modalities=cfg.teacher_input == "concat",
+            )
+            teacher_targets = teacher_outputs['opt_latent_cls']
+            if cfg.teacher_input == "separate":
+                teacher_targets = torch.cat((teacher_targets, teacher_outputs['sar_latent_cls']), dim=0)
 
             if global_it % cfg.recon_interval == 0:
                 student_outputs, recon_loss, recon_outputs = self.model(
@@ -188,13 +200,13 @@ class RSCROMTrainer(BaseTrainer):
                         batch_index=-1, normalize=True)
             else:
                 student_outputs, recon_loss = self.model(
-                    opts, sars, imgs_hr=hrs,
+                    opts, sars, imgs2_t=sars_target, imgs_hr=hrs,
                     mask_ratio=cfg.mask_ratio, return_output=False)
 
             student_outputs = student_outputs['latent_cls']
 
         cur_e = global_it // self.iters_per_epoch
-        cls_dino_loss = self.dino_loss(student_outputs, opt_teacher_outputs, cur_e)
+        cls_dino_loss = self.dino_loss(student_outputs, teacher_targets, cur_e)
 
         hr_dino_loss_val = 0.0
         if cfg.use_hr_branch and hrs is not None:

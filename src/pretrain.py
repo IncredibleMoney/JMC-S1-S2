@@ -1,34 +1,40 @@
-"""Pretrain JMC-S1/2 on paired optical and SAR views."""
+"""Pretrain JMC-S1/2, MAE, or MultiMAE on SEN12MS."""
 
 import argparse
-from pathlib import Path
 
-from rscrom.trainer.rscrom_trainer import RSCROMTrainer, TrainCfg
+from jmc.trainer.baseline_trainer import BaselineTrainer
+from jmc.trainer.jmc_trainer import JMCTrainer, TrainCfg
 
 def parse_args() -> TrainCfg:
     parser = argparse.ArgumentParser(description=__doc__)
 
     # 数据 / IO
-    parser.add_argument("--data-dir", required=True, help="Root of the extracted SEN1-2 dataset")
+    parser.add_argument("--data-dir", required=True, help="Root of the SEN12MS dataset")
+    parser.add_argument("--dataset", choices=["sen12ms", "sen1-2"], default="sen12ms",
+                        help="SEN12MS is the paper dataset; SEN1-2 is a legacy JMC recipe")
     parser.add_argument("--output-root", default="outputs", help="Directory for training artifacts")
     parser.add_argument("--exp-name", type=str, default=None,
-                        help="Experiment name (defaults to the script name)")
+                        help="Experiment name (defaults to the architecture)")
 
     # 模型
     parser.add_argument("--arch", type=str, default="jmc-small",
-                        choices=["jmc-small", "jmc-base"])
+                        choices=["jmc-small", "jmc-base", "mae-small", "mae-base",
+                                 "multimae-small", "multimae-base"])
+    parser.add_argument("--teacher-input", choices=["rgb", "concat", "separate"], default="rgb")
+    parser.add_argument("--no-tokenizer-layernorm", action="store_true")
 
     # 训练超参
-    parser.add_argument("--batch-size-per-gpu", type=int, default=256)
-    parser.add_argument("--epochs", type=int, default=100)
+    parser.add_argument("--batch-size-per-gpu", type=int, default=128)
+    parser.add_argument("--num-workers", type=int, default=8)
+    parser.add_argument("--epochs", type=int, default=200)
     parser.add_argument("--base-lr", type=float, default=1.5e-4)
     parser.add_argument("--min-lr", type=float, default=1e-6)
-    parser.add_argument("--warmup-epochs", type=int, default=1)
+    parser.add_argument("--warmup-epochs", type=int)
     parser.add_argument("--warmup-steps", type=int, default=-1,
                         help="Cap the number of warmup steps when positive")
     parser.add_argument("--weight-decay", type=float, default=0.05)
     parser.add_argument("--weight-decay-end", type=float, default=0.05)
-    parser.add_argument("--mask-ratio", type=float, default=0.50)
+    parser.add_argument("--mask-ratio", type=float)
     parser.add_argument("--optimizer", type=str, default="adamw",
                         choices=["adamw", "sgd", "lars"])
     parser.add_argument("--scheduler", type=str, default="cosine",
@@ -49,24 +55,30 @@ def parse_args() -> TrainCfg:
 
     args = parser.parse_args()
 
-    # exp_name 默认取脚本文件名
-    if args.exp_name is None:
-        args.exp_name = Path(__file__).stem
-
-    description = (
-        f"RSCROM 预训练 ({args.arch})\n"
-        f"Student: S2-RGB + S1-SAR → cross-modal masking recon\n"
-        f"Teacher: S2-RGB → DINO cls token alignment\n"
-        f"mask_ratio={args.mask_ratio}, lr={args.base_lr}, bs/gpu={args.batch_size_per_gpu}\n"
-        f"dataset: SEN12"
-    )
+    is_jmc = args.arch.startswith("jmc")
+    is_mae = args.arch.startswith("mae")
+    if args.dataset == "sen1-2" and not is_jmc:
+        parser.error("MAE and MultiMAE baseline training uses SEN12MS")
+    if not is_jmc and (args.teacher_input != "rgb" or args.no_tokenizer_layernorm):
+        parser.error("Teacher and tokenizer ablations are specific to JMC")
+    if args.mask_ratio is None:
+        args.mask_ratio = 0.75 if is_mae else 0.50
+    if not 0 < args.mask_ratio < 1:
+        parser.error("--mask-ratio must be between 0 and 1")
+    if args.warmup_epochs is None:
+        args.warmup_epochs = min(1 if is_jmc else 40, args.epochs)
+    sar_channels = 2 if args.dataset == "sen12ms" else 1
 
     cfg = TrainCfg(
         data_dir=args.data_dir,
         output_root=args.output_root,
-        exp_name=args.exp_name,
+        exp_name=args.exp_name or args.arch,
         arch=args.arch,
-        in_chans=[3, 1],
+        in_chans=3 if is_mae else [3, sar_channels],
+        dataset=args.dataset,
+        teacher_input=args.teacher_input,
+        tokenizer_layernorm=not args.no_tokenizer_layernorm,
+        num_workers=args.num_workers,
         batch_size_per_gpu=args.batch_size_per_gpu,
         epochs=args.epochs,
         base_lr=args.base_lr,
@@ -87,12 +99,13 @@ def parse_args() -> TrainCfg:
         debug_max_steps_per_epoch=args.debug_max_steps_per_epoch,
         debug_max_epochs=args.debug_max_epochs,
         recon_interval=500,
-        description=description,
+        name=args.arch.split("-")[0],
+        description=f"{args.arch} pretraining on {args.dataset}\n",
     )
     return cfg
 
 
 if __name__ == "__main__":
     cfg = parse_args()
-    trainer = RSCROMTrainer(cfg)
+    trainer = JMCTrainer(cfg) if cfg.arch.startswith("jmc") else BaselineTrainer(cfg)
     trainer.run()

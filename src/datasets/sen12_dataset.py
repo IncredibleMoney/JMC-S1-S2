@@ -29,21 +29,7 @@ class RandomGaussianBlur(nn.Module):
         return F.gaussian_blur(img, kernel_size=[self.kernel_size, self.kernel_size], sigma=[sigma, sigma])
 
 
-class RandomSolarization(nn.Module):
-    def __init__(self, p=0.0, threshold_ratio=0.5):
-        super().__init__()
-        self.p = float(p)
-        self.threshold_ratio = float(threshold_ratio)
-
-    def forward(self, img: torch.Tensor) -> torch.Tensor:
-        if torch.rand(()) >= self.p:
-            return img
-        maxv = float(torch.nan_to_num(img, nan=0.0, posinf=0.0, neginf=0.0).abs().max().clamp(min=1e-6))
-        thr = self.threshold_ratio * maxv
-        return torch.where(img <= thr, img, maxv - img)
-
-
-class DataAugRSCROM(object):
+class DataAugJMC(object):
     def __init__(self,
                  global_crops_scale=(0.4, 1.0),
                  out_size=224,
@@ -201,7 +187,7 @@ class SEN12DatasetNN(Dataset):
     def __init__(self, base_dir, transform=None, num_views=2):
         super(SEN12DatasetNN, self).__init__()
         self.base_dir = base_dir
-        self.transform = transform if transform is not None else DataAugRSCROM(
+        self.transform = transform if transform is not None else DataAugJMC(
             global_crops_scale=(0.4, 1.0),
             num_views=num_views,
             s1_mean=s1_mean,

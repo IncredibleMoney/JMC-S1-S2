@@ -17,7 +17,7 @@ import torch.nn as nn
 
 from .vision_transformer import PatchEmbed, Block
 
-from rscrom.utils import get_2d_sincos_pos_embed
+from jmc.utils import get_2d_sincos_pos_embed
 
 
 class MaskedAutoencoderViT(nn.Module):
@@ -264,6 +264,7 @@ class ViTBackbone(nn.Module):
         # --------------------------------------------------------------------------
         # MAE encoder specifics
         self.embed_dim = embed_dim
+        self.patch_size = patch_size
         self.patch_embed = PatchEmbed(img_size, patch_size, in_chans, embed_dim)
         num_patches = self.patch_embed.num_patches
 

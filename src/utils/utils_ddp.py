@@ -123,16 +123,7 @@ class DistEnv:
                 pass
         self._initialized = False
 
-    def barrier(self):
-        if dist.is_available() and dist.is_initialized():
-            dist.barrier()
-
     # ---------- 日志与存档 ----------
-    def print0(self, *args, **kwargs):
-        if self.is_main_process:
-            print(*args, **kwargs)
-            self.logger.info(" ".join(str(a) for a in args))
-
     def save_on_master(self, state: dict, path: str):
         if not self.is_main_node:
             return
@@ -212,41 +203,3 @@ class DistEnv:
             if op=='mean':
                 t /= self.world_size
         return t
-
-    def reduce_sum_float(self, value: float) -> float:
-        """
-        常用的 float 求和规约（例如样本数、正确数）。
-        """
-        t = torch.tensor([value], dtype=torch.float64, device=self.device)
-        if dist.is_available() and dist.is_initialized():
-            dist.all_reduce(t, op=dist.ReduceOp.SUM)
-        return float(t.item())
-
-
-# ------------------ 用法示例 ------------------
-# from dist_env import DistEnv
-# def main():
-#     env = DistEnv(backend="nccl", dist_url="env://", seed=42)
-#     env.setup()
-#
-#     device = env.device
-#     env.print0(f"Rank {env.rank}/{env.world_size} on {device}")
-#
-#     # 构建模型并包成 DDP
-#     model = YourModel().to(device)
-#     model = env.wrap_model(model)  # 分布式自动变成 DDP，单机返回原模型
-#
-#     # 构建 DataLoader
-#     train_loader, train_sampler = env.make_dataloader(train_dataset, batch_size=128)
-#     # 每个 epoch 前，若使用了 DistributedSampler，记得设置 epoch
-#     # if train_sampler is not None:
-#     #     train_sampler.set_epoch(epoch)
-#
-#     # 训练循环...
-#     # 只在主进程存断点
-#     # env.save_on_master({"model": model.module.state_dict() if isinstance(model, DDP) else model.state_dict()}, "ckpt.pt")
-#
-#     env.cleanup()
-#
-# if __name__ == "__main__":
-#     main()

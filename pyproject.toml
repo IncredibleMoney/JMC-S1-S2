@@ -16,6 +16,10 @@ dependencies = [
     "matplotlib",
 ]
 
-[tool.setuptools.packages.find]
-where = ["src"]
-include = ["rscrom", "rscrom.*"]
+[project.optional-dependencies]
+segmentation = ["rasterio"]
+sen12ms = ["rasterio", "scipy"]
+
+[tool.setuptools]
+package-dir = {jmc = "src"}
+packages = ["jmc", "jmc.datasets", "jmc.models", "jmc.trainer", "jmc.utils"]
