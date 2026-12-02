@@ -1,0 +1,38 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite the paper below."
+title: "JMC-S1/2"
+type: software
+authors:
+  - family-names: Qian
+    given-names: Chen
+  - family-names: Liu
+    given-names: Tang
+  - family-names: Wu
+    given-names: Bingxian
+  - family-names: Lu
+    given-names: Yuxiang
+  - family-names: Yao
+    given-names: Ling
+  - family-names: Zhou
+    given-names: Chenghu
+preferred-citation:
+  type: conference-paper
+  title: "JMC-S1/2: Joint Masked Autoencoding and Contrastive Learning for Multimodal Sentinel-1/2 Imagery"
+  collection-title: "IGARSS 2026 - 2026 IEEE International Geoscience and Remote Sensing Symposium"
+  year: 2026
+  start: 2041
+  end: 2045
+  doi: "10.1109/IGARSS60577.2026.11730307"
+  authors:
+    - family-names: Qian
+      given-names: Chen
+    - family-names: Liu
+      given-names: Tang
+    - family-names: Wu
+      given-names: Bingxian
+    - family-names: Lu
+      given-names: Yuxiang
+    - family-names: Yao
+      given-names: Ling
+    - family-names: Zhou
+      given-names: Chenghu

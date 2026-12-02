@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jmc-s1-s2"
+version = "0.1.0"
+description = "Joint masked autoencoding and contrastive learning for Sentinel-1/2 imagery"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.6",
+    "torchvision>=0.21",
+    "numpy",
+    "Pillow",
+    "matplotlib",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["rscrom", "rscrom.*"]
