@@ -1,6 +1,6 @@
 # JMC-S1/2: Joint Masked Autoencoding and Contrastive Learning for Multimodal Sentinel-1/2 Imagery
 
-Official implementation of the JMC-S1/2 pixel-reconstruction model presented at IGARSS 2026.
+Official implementation of the JMC-S1/2 pixel-reconstruction model (IGARSS 2026 oral presentation).
 
 Chen Qian, Tang Liu, Bingxian Wu, Yuxiang Lu and Ling Yao
 
